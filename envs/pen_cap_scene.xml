@@ -23,7 +23,7 @@
     <mesh name="cap_mesh" file="../assets/Sharpie_Cap.stl" scale="0.001 0.001 0.001"/>
     <mesh name="holder_mesh" file="../assets/sharpie_holder_x30.stl" scale="0.001 0.001 0.001"/>
     <material name="table_mat" rgba="0.88 0.90 0.92 1"/>
-    <material name="marker_mat" rgba="0.16 0.17 0.19 1"/>
+    <material name="marker_mat" rgba="0.5 0.5 0.5 1"/>
     <material name="cap_mat" rgba="0.10 0.12 0.15 1"/>
     <material name="holder_mat" rgba="0.55 0.59 0.64 1"/>
   </asset>
@@ -35,7 +35,7 @@
          on the attached robot's camera body and moves with the gripper. -->
     <camera name="overhead" pos="0 0 1.40" zaxis="0 0 1" fovy="50" resolution="640 480"/>
     <geom name="floor" type="plane" pos="0 0 0" size="2 2 0.1" rgba="1 1 1 1"/>
-    <geom name="backdrop" type="plane" pos="0 0.75 0.8" euler="90 0 0" size="2 2 0.1" rgba="1 1 1 1" contype="0" conaffinity="0"/>
+    <geom name="backdrop" type="plane" pos="0 0.75 0.8" euler="1.57079632679 0 0" size="2 2 0.1" rgba="1 1 1 1" contype="0" conaffinity="0"/>
 
     <!-- Table: top face z=0.75 m. -->
     <geom name="table" type="box" pos="0 0 0.725" size="0.55 0.40 0.025"
@@ -47,30 +47,73 @@
       <attach model="so101" prefix="robot_"/>
     </body>
 
-    <!-- Holder STL is offset so its measured minimum Z touches the tabletop.
-         This visual is static; the separate collision mesh provides contact. -->
+    <!-- Measured STL: 6 by 5 holes at 14 mm pitch, radius 6.5 mm,
+         from local z=-72 to +18 mm. A 2 mm floor closes the holes.
+         Thin box walls leave 13 mm square collision openings; the
+         separate visual mesh retains the round holes. -->
     <body name="holder" pos="0.12 0.02 0.824">
       <geom name="holder_visual" type="mesh" mesh="holder_mesh" material="holder_mat"
             contype="0" conaffinity="0" group="2"/>
-      <geom name="holder_collision" type="mesh" mesh="holder_mesh" rgba="0 0 0 0"
-            friction="1.1 0.01 0.001" group="3"/>
+      <!-- Extend the floor collider into the table so a dropped tip cannot
+           cross the 2 mm printed base and contact its underside. -->
+      <geom name="holder_floor_collision" type="box" pos="-0.015 0.044 -0.080"
+            size="0.043 0.036 0.008" rgba="0 0 0 0" group="3"/>
+      <geom name="holder_x_edge_left" type="box" pos="-0.0575 0.044 -0.027"
+            size="0.0005 0.036 0.045" rgba="0 0 0 0" group="3"/>
+      <geom name="holder_x_edge_right" type="box" pos="0.0275 0.044 -0.027"
+            size="0.0005 0.036 0.045" rgba="0 0 0 0" group="3"/>
+      <replicate count="5" offset="0.014 0 0">
+        <geom name="holder_x_wall" type="box" pos="-0.043 0.044 -0.027"
+              size="0.0005 0.036 0.045" rgba="0 0 0 0" group="3"/>
+      </replicate>
+      <geom name="holder_y_edge_front" type="box" pos="-0.015 0.0085 -0.027"
+            size="0.043 0.0005 0.045" rgba="0 0 0 0" group="3"/>
+      <geom name="holder_y_edge_back" type="box" pos="-0.015 0.0795 -0.027"
+            size="0.043 0.0005 0.045" rgba="0 0 0 0" group="3"/>
+      <replicate count="4" offset="0 0.014 0">
+        <geom name="holder_y_wall" type="box" pos="-0.015 0.023 -0.027"
+              size="0.043 0.0005 0.045" rgba="0 0 0 0" group="3"/>
+      </replicate>
     </body>
 
     <!-- Marker and cap are independent free bodies. Primitive collision shapes
          approximate the narrow marker tip and the cap's open lower 22 mm so
-         the cap can slide over the tip. Explicit inertias keep masses
-         independent of the visual STL geometry. -->
-    <body name="marker" pos="0.015 -0.10 0.75615" quat="0.70710678 0 0.70710678 0">
-      <freejoint name="marker_free"/>
-      <inertial pos="0 0 0" mass="0.014" diaginertia="0.0000185 0.0000185 0.00000027"/>
-      <geom name="marker_visual" type="mesh" mesh="marker_mesh" pos="0 0 -0.06277"
-            material="marker_mat" contype="0" conaffinity="0" group="2"/>
-      <geom name="marker_barrel_collision" type="cylinder" pos="0 0 0.010" size="0.00615 0.05277"
-            friction="1.0 0.01 0.001" rgba="0 0 0 0" group="3"/>
-      <geom name="marker_neck_collision" type="cylinder" pos="0 0 -0.04777" size="0.0048 0.005"
-            friction="1.0 0.01 0.001" rgba="0 0 0 0" group="3"/>
-      <geom name="marker_tip_collision" type="cylinder" pos="0 0 -0.05777" size="0.00285 0.005"
-            friction="1.0 0.01 0.001" rgba="0 0 0 0" group="3"/>
+         the cap can slide over the tip. The 14 g / 4 g masses are assumptions;
+         their inertias approximate 125.54 mm / 52 mm slender bodies. Measure
+         the real objects before using these values for sim-to-real tuning. -->
+    <body name="marker" pos="0.015 -0.10 0.75615"
+        quat="0.70710678 0 0.70710678 0">
+
+        <freejoint name="marker_free"/>
+
+        <inertial pos="0 0 0" mass="0.014"
+                diaginertia="0.0000185 0.0000185 0.00000027"/>
+
+        <geom name="marker_visual"
+            type="mesh"
+            mesh="marker_mesh"
+            pos="0 0 -0.06277"
+            material="marker_mat"
+            contype="0" conaffinity="0"
+            group="2"/>
+
+        <geom name="marker_barrel_collision"
+            type="cylinder"
+            pos="0 0 0.010"
+            size="0.00615 0.05277"
+            friction="1.0 0.01 0.001"
+            rgba="0 0 0 0"
+            group="3"/>
+
+        <!-- STL tip runs from source z=0 to 20 mm, or body z=-62.77
+             to -42.77 mm. These stepped radii follow its measured taper. -->
+        <geom name="marker_tip_collision" type="cylinder" pos="0 0 -0.05927"
+              size="0.00205 0.0035" friction="1 0.01 0.001" rgba="0 0 0 0" group="3"/>
+        <geom name="marker_neck_collision" type="cylinder" pos="0 0 -0.05177"
+              size="0.0041 0.004" friction="1 0.01 0.001" rgba="0 0 0 0" group="3"/>
+        <geom name="marker_shoulder_collision" type="cylinder" pos="0 0 -0.04527"
+              size="0.00535 0.0025" friction="1 0.01 0.001" rgba="0 0 0 0" group="3"/>
+
     </body>
 
     <body name="cap" pos="0.005 0.13 0.776">
@@ -80,16 +123,21 @@
             material="cap_mat" contype="0" conaffinity="0" group="2"/>
       <!-- Eight wall strips leave a central opening. A solid upper section
            represents the closed end; this is an approximation of the STL. -->
-      <geom name="cap_closed_end" type="cylinder" pos="0 0 0.011" size="0.0050 0.015"
-            friction="1.0 0.01 0.001" rgba="0 0 0 0" group="3"/>
-      <geom name="cap_wall_0" type="box" pos="0.0059 0 -0.015" size="0.0006 0.00225 0.011" rgba="0 0 0 0" group="3"/>
-      <geom name="cap_wall_45" type="box" pos="0.004172 0.004172 -0.015" euler="0 0 0.785398" size="0.0006 0.00225 0.011" rgba="0 0 0 0" group="3"/>
-      <geom name="cap_wall_90" type="box" pos="0 0.0059 -0.015" euler="0 0 1.570796" size="0.0006 0.00225 0.011" rgba="0 0 0 0" group="3"/>
-      <geom name="cap_wall_135" type="box" pos="-0.004172 0.004172 -0.015" euler="0 0 2.356194" size="0.0006 0.00225 0.011" rgba="0 0 0 0" group="3"/>
-      <geom name="cap_wall_180" type="box" pos="-0.0059 0 -0.015" euler="0 0 3.141593" size="0.0006 0.00225 0.011" rgba="0 0 0 0" group="3"/>
-      <geom name="cap_wall_225" type="box" pos="-0.004172 -0.004172 -0.015" euler="0 0 3.926991" size="0.0006 0.00225 0.011" rgba="0 0 0 0" group="3"/>
-      <geom name="cap_wall_270" type="box" pos="0 -0.0059 -0.015" euler="0 0 4.712389" size="0.0006 0.00225 0.011" rgba="0 0 0 0" group="3"/>
-      <geom name="cap_wall_315" type="box" pos="0.004172 -0.004172 -0.015" euler="0 0 5.497787" size="0.0006 0.00225 0.011" rgba="0 0 0 0" group="3"/>
+      <!-- The STL's closed end tapers from roughly 6.4 to 4.1 mm radius. -->
+      <geom name="cap_closed_lower" type="cylinder" pos="0 0 0.001" size="0.0063 0.005"
+            friction="1.0 0.01 0.001" solref="0.015 1" rgba="0 0 0 0" group="3"/>
+      <geom name="cap_closed_middle" type="cylinder" pos="0 0 0.011" size="0.0058 0.005"
+            friction="1.0 0.01 0.001" solref="0.015 1" rgba="0 0 0 0" group="3"/>
+      <geom name="cap_closed_upper" type="cylinder" pos="0 0 0.021" size="0.0045 0.005"
+            friction="1.0 0.01 0.001" solref="0.015 1" rgba="0 0 0 0" group="3"/>
+      <geom name="cap_wall_0" type="box" pos="0.0059 0 -0.015" size="0.0006 0.00225 0.011" solref="0.015 1" rgba="0 0 0 0" group="3"/>
+      <geom name="cap_wall_45" type="box" pos="0.004172 0.004172 -0.015" euler="0 0 0.785398" size="0.0006 0.00225 0.011" solref="0.015 1" rgba="0 0 0 0" group="3"/>
+      <geom name="cap_wall_90" type="box" pos="0 0.0059 -0.015" euler="0 0 1.570796" size="0.0006 0.00225 0.011" solref="0.015 1" rgba="0 0 0 0" group="3"/>
+      <geom name="cap_wall_135" type="box" pos="-0.004172 0.004172 -0.015" euler="0 0 2.356194" size="0.0006 0.00225 0.011" solref="0.015 1" rgba="0 0 0 0" group="3"/>
+      <geom name="cap_wall_180" type="box" pos="-0.0059 0 -0.015" euler="0 0 3.141593" size="0.0006 0.00225 0.011" solref="0.015 1" rgba="0 0 0 0" group="3"/>
+      <geom name="cap_wall_225" type="box" pos="-0.004172 -0.004172 -0.015" euler="0 0 3.926991" size="0.0006 0.00225 0.011" solref="0.015 1" rgba="0 0 0 0" group="3"/>
+      <geom name="cap_wall_270" type="box" pos="0 -0.0059 -0.015" euler="0 0 4.712389" size="0.0006 0.00225 0.011" solref="0.015 1" rgba="0 0 0 0" group="3"/>
+      <geom name="cap_wall_315" type="box" pos="0.004172 -0.004172 -0.015" euler="0 0 5.497787" size="0.0006 0.00225 0.011" solref="0.015 1" rgba="0 0 0 0" group="3"/>
     </body>
   </worldbody>
 
