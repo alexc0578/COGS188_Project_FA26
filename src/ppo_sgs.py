@@ -1,11 +1,7 @@
 """Train or evaluate PPO + subgoal-guided shaping (SGS) for capping a marker.
 
-This module deliberately learns the *cap-placement* part of the demonstration
-in :mod:`scripts.pick_and_place`: reset places the marker upright in a holder
-hole, then PPO must approach, grasp, transfer, align, lower, and release the
-cap.  Staging the marker is a curriculum choice, not a claim that the full
-two-object task is solved.  The scripted demo remains the reference for the
-complete "place marker, then cap it" task.
+Episodes can begin with the marker on the table or upright in the holder.
+Tabletop starts add pickup and holder-placement stages before cap placement.
 
 The environment exposes only a 61-float state vector and six bounded joint
 targets.  No IK, scripted motions, or privileged future state are used by the
@@ -22,7 +18,7 @@ import time
 from dataclasses import asdict, dataclass, replace
 from enum import IntEnum
 from pathlib import Path
-from typing import Any, NamedTuple
+from typing import Any, Literal, NamedTuple
 
 import gymnasium as gym
 import mujoco
@@ -65,6 +61,10 @@ MARKER_TIP_OFFSET = 0.059
 SEATED_CAP_CENTER_OFFSET = 0.070
 MARKER_HOLE_POSITION = np.array([0.098, 0.064, 0.8145], dtype=np.float64)
 MARKER_DOWN_QUAT = np.array([0.0, 1.0, 0.0, 0.0], dtype=np.float64)
+UP = np.array([0.0, 0.0, 1.0])
+MARKER_HOLE_HOVER = np.array([*MARKER_HOLE_POSITION[:2], 0.92])
+MARKER_RELEASE_POSITION = np.array([*MARKER_HOLE_POSITION[:2], 0.829])
+MarkerStart = Literal["mixed", "holder", "table"]
 
 OBS_DIM = 61
 ACTION_DIM = len(ACTUATOR_NAMES)
@@ -72,12 +72,19 @@ OBSERVATION_VERSION = 1
 
 
 class Phase(IntEnum):
-    """Monotonic SGS stages for the cap-placement curriculum."""
+    """SGS stages for placing the marker and cap."""
 
     APPROACH_CAP = 0
     GRASP_CAP = 1
     ALIGN_WITH_MARKER = 2
     INSERT_CAP = 3
+    APPROACH_MARKER = 4
+    GRASP_MARKER = 5
+    ALIGN_MARKER_WITH_HOLDER = 6
+    INSERT_MARKER = 7
+
+
+CAP_PHASE_COUNT = int(Phase.APPROACH_MARKER)
 
 
 @dataclass(frozen=True)
@@ -109,6 +116,9 @@ class AssignmentConfig:
     success_alignment_cos: float = 0.95
     success_hold_steps: int = 5
     cap_xy_jitter: float = 0.004
+    marker_start: MarkerStart = "mixed"
+    marker_xy_jitter: float = 0.010
+    marker_placement_steps: int = 300
 
 
 @dataclass(frozen=True)
@@ -116,9 +126,7 @@ class Subgoal:
     """The phase-local controlled-point target used by SGS.
 
     In approach/grasp phases, ``target_position`` refers to the gripper frame.
-    In align/insert phases it refers to the cap body's centre, which is the
-    useful controlled point once the cap is held.  This distinction is handled
-    in :meth:`PenCapEnv._potential`.
+    In align/insert phases it refers to the centre of the object being placed.
     """
 
     phase: Phase
@@ -161,7 +169,7 @@ def rotation_6d(rotation: np.ndarray) -> np.ndarray:
 
 
 class PenCapEnv(gym.Env[np.ndarray, np.ndarray]):
-    """Gymnasium environment for learning to cap an already-seated marker.
+    """Gymnasium environment for learning to place and cap a marker.
 
     An action is six normalized values in ``[-1, 1]``.  MuJoCo position
     actuators convert them to their XML ``ctrlrange`` values; low gripper
@@ -169,7 +177,8 @@ class PenCapEnv(gym.Env[np.ndarray, np.ndarray]):
 
     The 61-element observation is intentionally state based rather than image
     based: six joint positions, six joint velocities, gripper/cap/marker poses
-    and velocities, two task-relative vectors, and a one-hot SGS phase.  World
+    and velocities, two task-relative vectors, and four SGS phase features.
+    The active slot is +1 for cap stages and -1 for marker stages. World
     distances are divided by 0.35 m and velocities by fixed physical scales,
     so a network sees roughly order-one features without looking at future data.
     """
@@ -178,6 +187,8 @@ class PenCapEnv(gym.Env[np.ndarray, np.ndarray]):
 
     def __init__(self, config: AssignmentConfig, render_mode: str | None = None):
         super().__init__()
+        if config.marker_start not in ("mixed", "holder", "table"):
+            raise ValueError(f"Unknown marker start: {config.marker_start!r}")
         self.config = config
         self.model = mujoco.MjModel.from_xml_path(str(SCENE_PATH))
         self.data = mujoco.MjData(self.model)
@@ -188,6 +199,8 @@ class PenCapEnv(gym.Env[np.ndarray, np.ndarray]):
         self._success_steps = 0
         self._episode_return = 0.0
         self._episode_phase_counts = np.zeros(len(Phase), dtype=np.int64)
+        self.marker_start: Literal["holder", "table"] = "holder"
+        self.episode_step_limit = config.episode_steps
         self.last_rollout_metrics: dict[str, list[float]] = {
             "returns": [], "lengths": [], "successes": []
         }
@@ -276,8 +289,10 @@ class PenCapEnv(gym.Env[np.ndarray, np.ndarray]):
             marker_velocity[3:] / linear_velocity_scale,
             marker_velocity[:3] / angular_velocity_scale,
         ]
-        phase = np.zeros(len(Phase), dtype=np.float64)
-        phase[int(self.phase)] = 1.0
+        phase = np.zeros(CAP_PHASE_COUNT, dtype=np.float64)
+        phase[int(self.phase) % CAP_PHASE_COUNT] = (
+            -1.0 if self.phase >= Phase.APPROACH_MARKER else 1.0
+        )
         observation = np.concatenate(
             (
                 joint_positions,
@@ -312,13 +327,7 @@ class PenCapEnv(gym.Env[np.ndarray, np.ndarray]):
         self.data.qvel[dof_adr : dof_adr + 6] = 0.0
 
     def _randomize_reset(self) -> None:
-        """Set the cap on the table and marker in the reference holder hole.
-
-        The marker's placement is the curriculum boundary.  It is exactly the
-        stable pose demonstrated by ``pick_and_place.py`` (centre hole index
-        ``(2, 2)``).  The cap receives small XY/yaw noise so a policy cannot
-        memorize a single pickup coordinate, but it is never reset pre-capped.
-        """
+        """Stage the unassembled objects for the selected starting pose."""
 
         cap_position = np.array([0.005, 0.130, 0.776], dtype=np.float64)
         cap_position[:2] += self.np_random.uniform(
@@ -327,20 +336,25 @@ class PenCapEnv(gym.Env[np.ndarray, np.ndarray]):
         yaw = float(self.np_random.uniform(-0.15, 0.15))
         cap_quat = np.array([math.cos(yaw / 2), 0.0, 0.0, math.sin(yaw / 2)])
         self._set_free_body(self._cap_qpos_adr, self._cap_dof_adr, cap_position, cap_quat)
-        self._set_free_body(
-            self._marker_qpos_adr,
-            self._marker_dof_adr,
-            MARKER_HOLE_POSITION,
-            MARKER_DOWN_QUAT,
-        )
+        if self.marker_start == "holder":
+            self._set_free_body(
+                self._marker_qpos_adr,
+                self._marker_dof_adr,
+                MARKER_HOLE_POSITION,
+                MARKER_DOWN_QUAT,
+            )
+        else:
+            # mj_resetData restores the scene's horizontal tabletop marker.
+            start_xy = slice(self._marker_qpos_adr, self._marker_qpos_adr + 2)
+            self.data.qpos[start_xy] += self.np_random.uniform(
+                -self.config.marker_xy_jitter, self.config.marker_xy_jitter, size=2
+            )
         # Prevent a large initial position-servo impulse.  The gripper starts open.
         self.data.ctrl[self._actuator_ids] = self.data.qpos[self._joint_qpos_adrs]
         self.data.ctrl[self._actuator_ids[-1]] = self._ctrl_high[-1]
         mujoco.mj_forward(self.model, self.data)
 
-    def _cap_is_grasped(self) -> bool:
-        """Require both named fingertip pads to contact the cap, as in the demo."""
-
+    def _contacting_pads(self, body_id: int) -> set[int]:
         contacted_pads: set[int] = set()
         for contact_index in range(self.data.ncon):
             contact = self.data.contact[contact_index]
@@ -348,10 +362,13 @@ class PenCapEnv(gym.Env[np.ndarray, np.ndarray]):
                 int(self.model.geom_bodyid[contact.geom1]),
                 int(self.model.geom_bodyid[contact.geom2]),
             }
-            if self._cap_body_id not in bodies:
+            if body_id not in bodies:
                 continue
             contacted_pads.update({contact.geom1, contact.geom2}.intersection(self._pad_geom_ids))
-        return contacted_pads == self._pad_geom_ids
+        return contacted_pads
+
+    def _cap_is_grasped(self) -> bool:
+        return self._contacting_pads(self._cap_body_id) == self._pad_geom_ids
 
     def _cap_touches_marker(self) -> bool:
         for contact_index in range(self.data.ncon):
@@ -364,8 +381,54 @@ class PenCapEnv(gym.Env[np.ndarray, np.ndarray]):
                 return True
         return False
 
+    def _marker_is_seated(self) -> bool:
+        offset = self.data.xpos[self._marker_body_id] - MARKER_HOLE_POSITION
+        return bool(
+            np.linalg.norm(offset[:2]) < 0.005
+            and abs(offset[2]) < 0.005
+            and self._marker_axis() @ (-UP) > 0.98
+        )
+
+    def _choose_marker_subgoal(self) -> Subgoal | None:
+        marker_position = self.data.xpos[self._marker_body_id]
+        marker_axis = self._marker_axis()
+        # The gripper site sits just above and to the side of the barrel
+        # during the top-down pickup in the reference demonstration.
+        pickup = marker_position + 0.004 * UP - 0.008 * unit(np.cross(UP, marker_axis))
+        hover = pickup + 0.040 * UP
+        if self.phase == Phase.APPROACH_MARKER:
+            ee_position = self.data.site_xpos[self._ee_site_id]
+            if np.linalg.norm(ee_position - hover) >= self.config.grasp_distance:
+                return Subgoal(self.phase, hover, marker_axis, False)
+            self.phase = Phase.GRASP_MARKER
+        if self.phase == Phase.GRASP_MARKER:
+            if self._contacting_pads(self._marker_body_id) != self._pad_geom_ids:
+                return Subgoal(self.phase, pickup, marker_axis, True)
+            self.phase = Phase.ALIGN_MARKER_WITH_HOLDER
+        if self.phase == Phase.ALIGN_MARKER_WITH_HOLDER:
+            aligned = marker_axis @ (-UP) > 0.99
+            if not aligned or np.linalg.norm(marker_position - MARKER_HOLE_HOVER) >= self.config.align_distance:
+                return Subgoal(self.phase, MARKER_HOLE_HOVER, -UP, True)
+            self.phase = Phase.INSERT_MARKER
+        if self._marker_is_seated() and not self._contacting_pads(self._marker_body_id):
+            self.phase = Phase.APPROACH_CAP
+            return None
+        # Once the barrel is inside the hole, release it to settle onto the floor.
+        offset = marker_position - MARKER_HOLE_POSITION
+        ready_to_release = (
+            np.linalg.norm(offset[:2]) < 0.003
+            and -0.005 < offset[2] < 0.016
+            and marker_axis @ (-UP) > 0.99
+        )
+        return Subgoal(self.phase, MARKER_RELEASE_POSITION, -UP, not ready_to_release)
+
     def choose_subgoal(self) -> Subgoal:
-        """Advance a monotonic SGS state machine using only current simulation state."""
+        """Advance the SGS stages using current simulation state."""
+
+        if self.phase >= Phase.APPROACH_MARKER:
+            marker_subgoal = self._choose_marker_subgoal()
+            if marker_subgoal is not None:
+                return marker_subgoal
 
         ee_position = self.data.site_xpos[self._ee_site_id]
         cap_position = self.data.xpos[self._cap_body_id]
@@ -382,7 +445,7 @@ class PenCapEnv(gym.Env[np.ndarray, np.ndarray]):
         if self.phase == Phase.GRASP_CAP and self._cap_is_grasped():
             self.phase = Phase.ALIGN_WITH_MARKER
         if self.phase == Phase.ALIGN_WITH_MARKER:
-            sufficiently_high = cap_position[2] > desired_cap[2] + 0.035
+            sufficiently_high = cap_position[2] > desired_cap[2] + CAP_MOUTH_OFFSET
             if horizontal_error < self.config.align_distance and cap_is_upright and sufficiently_high:
                 self.phase = Phase.INSERT_CAP
 
@@ -405,7 +468,8 @@ class PenCapEnv(gym.Env[np.ndarray, np.ndarray]):
         vertical_offset = float(relative @ (-marker_axis))
         lateral = relative - vertical_offset * (-marker_axis)
         return bool(
-            np.linalg.norm(lateral) < self.config.success_distance
+            self._marker_is_seated()
+            and np.linalg.norm(lateral) < self.config.success_distance
             and abs(vertical_offset - SEATED_CAP_CENTER_OFFSET) < 0.012
             and cap_axis @ (-marker_axis) > self.config.success_alignment_cos
             and self._cap_touches_marker()
@@ -419,16 +483,28 @@ class PenCapEnv(gym.Env[np.ndarray, np.ndarray]):
     def _potential(self, subgoal: Subgoal) -> float:
         """Phase-local potential. Larger values mean closer to that phase target."""
 
-        cap_position = self.data.xpos[self._cap_body_id]
-        cap_axis = self._cap_axis()
-        if subgoal.phase in (Phase.APPROACH_CAP, Phase.GRASP_CAP):
+        phase = subgoal.phase
+        if phase in (Phase.APPROACH_CAP, Phase.GRASP_CAP, Phase.APPROACH_MARKER, Phase.GRASP_MARKER):
             point = self.data.site_xpos[self._ee_site_id]
             distance = np.linalg.norm(point - subgoal.target_position)
-            return float(-distance / 0.10)
-        distance = np.linalg.norm(cap_position - subgoal.target_position)
-        alignment = float(np.clip(cap_axis @ subgoal.target_axis, -1.0, 1.0))
-        grasp = 1.0 if self._cap_is_grasped() else 0.0
+            alignment = 0.0
+            if phase in (Phase.APPROACH_MARKER, Phase.GRASP_MARKER):
+                rotation = self.data.site_xmat[self._ee_site_id].reshape(3, 3)
+                alignment = 0.15 * (
+                    rotation[:, 0] @ (-UP) + abs(rotation[:, 1] @ subgoal.target_axis)
+                )
+            return float(-distance / 0.10 + alignment)
+        placing_marker = phase >= Phase.APPROACH_MARKER
+        body_id = self._marker_body_id if placing_marker else self._cap_body_id
+        axis = self._marker_axis() if placing_marker else self._cap_axis()
+        distance = np.linalg.norm(self.data.xpos[body_id] - subgoal.target_position)
+        alignment = float(np.clip(axis @ subgoal.target_axis, -1.0, 1.0))
+        pads = self._contacting_pads(body_id)
+        grasp = float(pads == self._pad_geom_ids) if subgoal.gripper_closed else float(not pads)
         return float(-distance / 0.12 + 0.25 * alignment + 0.10 * grasp)
+
+    def _object_dropped(self) -> bool:
+        return bool(min(self.data.xpos[self._cap_body_id, 2], self.data.xpos[self._marker_body_id, 2]) < 0.705)
 
     def compute_reward(
         self, previous_potential: float | None, subgoal: Subgoal
@@ -440,8 +516,7 @@ class PenCapEnv(gym.Env[np.ndarray, np.ndarray]):
         # by comparing two unlike potentials, so begin shaping afresh there.
         shaping = 0.0 if previous_potential is None else self.config.gamma * potential - previous_potential
         success_bonus = 20.0 if self._is_success() else 0.0
-        cap_height = float(self.data.xpos[self._cap_body_id][2])
-        failure_penalty = -2.0 if cap_height < 0.705 else 0.0
+        failure_penalty = -2.0 if self._object_dropped() else 0.0
         reward = shaping + success_bonus + failure_penalty
         return float(reward), potential, {
             "reward_shaping": float(shaping),
@@ -460,11 +535,21 @@ class PenCapEnv(gym.Env[np.ndarray, np.ndarray]):
         self._success_steps = 0
         self._episode_return = 0.0
         self._episode_phase_counts.fill(0)
-        self.phase = Phase.APPROACH_CAP
+        marker_start = self.config.marker_start
+        if marker_start == "mixed":
+            marker_start = "table" if self.np_random.random() < 0.5 else "holder"
+        self.marker_start = marker_start
+        self.episode_step_limit = self.config.episode_steps
+        if self.marker_start == "table":
+            self.phase = Phase.APPROACH_MARKER
+            self.episode_step_limit += self.config.marker_placement_steps
+        else:
+            self.phase = Phase.APPROACH_CAP
         mujoco.mj_resetData(self.model, self.data)
         self._randomize_reset()
         observation = self._observation()
-        return observation, {"phase": self.phase.name, "curriculum": "marker_preseated"}
+        curriculum = "marker_on_table" if self.marker_start == "table" else "marker_preseated"
+        return observation, {"phase": self.phase.name, "curriculum": curriculum, "marker_start": self.marker_start}
 
     def step(
         self, action: np.ndarray) -> tuple[np.ndarray, float, bool, bool, dict[str, Any]]:
@@ -492,10 +577,10 @@ class PenCapEnv(gym.Env[np.ndarray, np.ndarray]):
         reward += action_penalty
         components["reward_action"] = action_penalty
         components["success_hold_steps"] = float(self._success_steps)
-        components["phase"] = float(int(self.phase))
+        components["phase_index"] = float(int(self.phase))
 
-        terminated = self._is_success() or self.data.xpos[self._cap_body_id][2] < 0.705
-        truncated = self._elapsed_steps >= self.config.episode_steps
+        terminated = self._is_success() or self._object_dropped()
+        truncated = self._elapsed_steps >= self.episode_step_limit
         self._episode_return += reward
         self._episode_phase_counts[int(self.phase)] += 1
         if terminated or truncated:
@@ -776,14 +861,20 @@ def train(config: AssignmentConfig) -> None:
     env.close()
 
 
-def evaluate(checkpoint: Path, episodes: int, view: bool = False) -> None:
+def evaluate(
+    checkpoint: Path, episodes: int, view: bool = False, marker_start: MarkerStart | None = None
+) -> None:
     """Run deterministic (mean-action) episodes and report actual task success."""
 
     require_torch()
     saved = torch.load(checkpoint, map_location="cpu", weights_only=False)
     if saved.get("observation_version") != OBSERVATION_VERSION:
         raise ValueError("Checkpoint uses a different observation layout.")
-    config = AssignmentConfig(**saved["config"])
+    # Checkpoints written before marker starts were configurable trained in the holder.
+    settings = {"marker_start": "holder", **saved["config"]}
+    if marker_start is not None:
+        settings["marker_start"] = marker_start
+    config = AssignmentConfig(**settings)
     env = PenCapEnv(config, render_mode="human" if view else None)
     policy = ActorCritic()
     policy.load_state_dict(saved["model"])
@@ -791,9 +882,9 @@ def evaluate(checkpoint: Path, episodes: int, view: bool = False) -> None:
     successes = 0
     episode_returns: list[float] = []
     for episode in range(episodes):
-        observation, _ = env.reset(seed=config.seed + 10_000 + episode)
+        observation, reset_info = env.reset(seed=config.seed + 10_000 + episode)
         total_reward = 0.0
-        for _ in range(config.episode_steps):
+        for _ in range(env.episode_step_limit):
             with torch.no_grad():
                 tensor = torch.as_tensor(observation[None], dtype=torch.float32)
                 action = policy.action_and_value(tensor, deterministic=True)[0].squeeze(0).numpy()
@@ -803,15 +894,20 @@ def evaluate(checkpoint: Path, episodes: int, view: bool = False) -> None:
                 successes += int(info["is_success"])
                 break
         episode_returns.append(total_reward)
-        print(f"episode {episode + 1:02d}: return={total_reward:.3f}, success={info['is_success']}, final_phase={info['phase']}")
+        print(
+            f"episode {episode + 1:02d}: marker_start={reset_info['marker_start']}, "
+            f"return={total_reward:.3f}, success={info['is_success']}, final_phase={info['phase']}"
+        )
     print(f"Deterministic success rate: {successes}/{episodes} = {successes / episodes:.1%}; mean return={np.mean(episode_returns):.3f}")
     env.close()
 
 
-def check_scene() -> None:
+def check_scene(marker_start: MarkerStart = "mixed") -> None:
     """Read-only preflight check that does not require PyTorch."""
 
-    model = mujoco.MjModel.from_xml_path(str(SCENE_PATH))
+    config = AssignmentConfig(marker_start=marker_start)
+    env = PenCapEnv(config)
+    model = env.model
     actuator_names = [model.actuator(i).name for i in range(model.nu)]
     body_names = [model.body(i).name for i in range(model.nbody)]
     site_names = [model.site(i).name for i in range(model.nsite)]
@@ -824,7 +920,9 @@ def check_scene() -> None:
     print(f"nq={model.nq}, nv={model.nv}, nu={model.nu}")
     print("Actuators:", ", ".join(actuator_names))
     print("ctrlrange:\n", model.actuator_ctrlrange)
-    print("Scene preflight passed. The PPO environment uses the marker-preseated curriculum.")
+    _, info = env.reset(seed=config.seed)
+    print(f"Scene preflight passed. Marker start: {info['marker_start']} (mode: {marker_start}).")
+    env.close()
 
 
 def main() -> None:
@@ -837,14 +935,19 @@ def main() -> None:
     parser.add_argument("--updates", type=int, help="override the number of training updates")
     parser.add_argument("--rollout-steps", type=int, help="override transitions per PPO update")
     parser.add_argument("--seed", type=int, help="override random seed")
+    parser.add_argument(
+        "--marker-start",
+        choices=("mixed", "holder", "table"),
+        help="marker reset mode: mixed for new training, checkpoint setting for evaluation",
+    )
     args = parser.parse_args()
     requested = sum((args.check_scene, args.train, args.evaluate is not None))
     if requested != 1:
         parser.error("choose exactly one of --check-scene, --train, or --evaluate")
     if args.check_scene:
-        check_scene()
+        check_scene(args.marker_start or "mixed")
     elif args.train:
-        config = AssignmentConfig()
+        config = AssignmentConfig(marker_start=args.marker_start or "mixed")
         if args.updates is not None:
             config = replace(config, updates=args.updates)
         if args.rollout_steps is not None:
@@ -853,7 +956,7 @@ def main() -> None:
             config = replace(config, seed=args.seed)
         train(config)
     else:
-        evaluate(args.evaluate, args.episodes, args.view)
+        evaluate(args.evaluate, args.episodes, args.view, args.marker_start)
 
 
 if __name__ == "__main__":
