@@ -29,3 +29,18 @@ uv run scripts/render_cameras.py
 The preview script uses a cap approach pose for the wrist view; it does not
 change the scene's default reset pose. The overhead camera placement and exact
 physical wrist camera model still need comparison with the real setup.
+
+## PPO helper verification
+
+The current PPO contribution contains rollout storage, generalized advantage
+estimation, and PPO loss calculations. It does not yet contain a trainable
+policy, a neural-network dependency, or a Gymnasium environment. Run the
+deterministic helper check with:
+
+```bash
+python3 scripts/evaluate_ppo.py
+```
+
+The reproducible JSON report is saved to
+`results/ppo/ppo_smoke_results.json`. It verifies the current PPO building
+blocks, not task success or a trained robot policy.
