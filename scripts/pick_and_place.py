@@ -1,8 +1,8 @@
-"""Pick the staged marker, place it in a holder hole, then cap it with IK.
+"""Pick the staged marker, place it in the SO-101 base socket, then cap it with IK.
 
 Headless: .venv/bin/python scripts/pick_and_place.py
 Animated on macOS: .venv/bin/mjpython scripts/pick_and_place.py --view
-The default destination is the central hole at grid index (2, 2).
+The destination is the small socket in the spare SO-101 base at the table edge.
 """
 
 import argparse
@@ -175,28 +175,42 @@ class PickAndPlace:
 
     def cap_marker(self):
         """Grasp the cap from the side, lift it, and seat it on the marker tip."""
-        # This side approach puts the finger normals nearly horizontal. A
-        # straight overhead grip leaves the cap too low to clear the holder.
+        # Rotate the original side grasp about the cap to approach from the
+        # table side of the edge-mounted arm. This keeps the same finger/cap
+        # transform while moving the pickup into the arm's reachable workspace.
         q_side = np.array([-0.610, 0.062, 1.405, -1.114, -1.520])
         trial = mujoco.MjData(self.model)
         trial.qpos[self.qadr] = q_side
         mujoco.mj_forward(self.model, trial)
         side_rotation = trial.xmat[self.gripper].reshape(3, 3).copy()
         side_position = trial.xpos[self.gripper].copy()
+        cap_position, _ = self.pose("cap")
+        angle = -1.37
+        c, s = np.cos(angle), np.sin(angle)
+        yaw = np.array([[c, -s, 0], [s, c, 0], [0, 0, 1]])
+        grip_position = cap_position + yaw @ (side_position - np.array([0.005, 0.49, 0.776]))
+        grip_rotation = yaw @ side_rotation
+        q_grip = self.solve_gripper(grip_position, grip_rotation, q_side)
         q_pre = self.solve_gripper(
-            side_position + [0, 0, 0.05], side_rotation, q_side
+            grip_position + [0, 0, 0.05], grip_rotation, q_grip
         )
 
+        current_position, current_rotation = self.pose("robot_gripper")
+        q_clear = self.solve_gripper(
+            current_position + [0, 0, 0.03], current_rotation,
+            self.data.qpos[self.qadr],
+        )
+        self.move("clear marker", q_clear, 2.0, GRIP_OPEN, "cap")
         self.move("cap approach", q_pre, 3.0, GRIP_OPEN, "cap")
-        self.move("cap descend", q_side, 2.0, GRIP_OPEN, "cap")
-        self.move("cap grip", q_side, 1.0, CAP_GRIP, "cap")
+        self.move("cap descend", q_grip, 2.0, GRIP_OPEN, "cap")
+        self.move("cap grip", q_grip, 1.0, CAP_GRIP, "cap")
         if not self.pad_contacts("cap"):
             raise RuntimeError("Cap was not grasped by both fingertips")
 
         cap_position, _ = self.pose("cap")
         q_lift = self.solve_held(
             "cap", np.array([*cap_position[:2], 0.90]), CAP_UP,
-            np.array([-0.581, -0.820, 0.650, 0.714, -1.431]),
+            q_grip,
         )
         self.move("cap lift", q_lift, 3.0, CAP_GRIP, "cap")
         if self.data.body("cap").xpos[2] < 0.88 or not self.pad_contacts("cap"):
@@ -204,23 +218,23 @@ class PickAndPlace:
 
         marker_position, _ = self.pose("marker")
         q_above = self.solve_held(
-            "cap", np.array([*marker_position[:2], 0.92]), CAP_UP,
-            np.array([-0.217, -0.337, 0.301, 0.406, -1.454]),
+            "cap", np.array([*marker_position[:2], marker_position[2] + 0.105]), CAP_UP,
+            self.data.qpos[self.qadr],
         )
         self.move("cap transfer", q_above, 4.0, CAP_GRIP, "cap")
-        if self.data.body("cap").xpos[2] < 0.89 or not self.pad_contacts("cap"):
+        if self.data.body("cap").xpos[2] < marker_position[2] + 0.09 or not self.pad_contacts("cap"):
             raise RuntimeError("Cap slipped during transfer")
 
         marker_position, _ = self.pose("marker")
         q_align = self.solve_held(
-            "cap", np.array([*marker_position[:2], 0.915]), CAP_UP,
+            "cap", np.array([*marker_position[:2], marker_position[2] + 0.100]), CAP_UP,
             self.data.qpos[self.qadr],
         )
         self.move("cap align", q_align, 1.5, CAP_GRIP, "cap")
-        for height in (0.900, 0.890, 0.883):
+        for offset in (0.086, 0.078, 0.070):
             marker_position, _ = self.pose("marker")
             q_lower = self.solve_held(
-                "cap", np.array([*marker_position[:2], height]), CAP_UP,
+                "cap", np.array([*marker_position[:2], marker_position[2] + offset]), CAP_UP,
                 self.data.qpos[self.qadr],
             )
             self.move("cap lower", q_lower, 1.5, CAP_GRIP, "cap")
@@ -230,25 +244,29 @@ class PickAndPlace:
         self.step(1000)
         cap_position, cap_rotation = self.pose("cap")
         marker_position, marker_rotation = self.pose("marker")
+        marker_up = -marker_rotation[:, 2]
+        relative = cap_position - marker_position
+        seated_depth = float(relative @ marker_up)
+        lateral_offset = np.linalg.norm(relative - seated_depth * marker_up)
         cap_contacts_marker = any(
             {self.model.geom_bodyid[c.geom1], self.model.geom_bodyid[c.geom2]}
             == {self.model.body("cap").id, self.marker}
             for c in self.data.contact
         )
         if not (
-            np.linalg.norm(cap_position[:2] - marker_position[:2]) < 0.002
-            and 0.065 < cap_position[2] - marker_position[2] < 0.075
-            and cap_rotation[:, 2] @ CAP_UP > 0.995
+            lateral_offset < 0.002
+            and 0.065 < seated_depth < 0.075
+            and cap_rotation[:, 2] @ marker_up > 0.995
             and marker_rotation[:, 2] @ MARKER_DOWN > 0.99
             and cap_contacts_marker
         ):
             raise RuntimeError(
                 f"Cap did not remain seated: cap {cap_position}, marker {marker_position}"
             )
-        print("Success: cap seated on marker in the holder")
+        print("Success: cap seated on marker in the SO-101 base")
 
-    def run(self, hole_x=2, hole_y=2, marker_only=False):
-        hole = np.array([0.07 + 0.014 * hole_x, 0.036 + 0.014 * hole_y])
+    def run(self, marker_only=False):
+        hole = np.array([0.098, 0.36])
         self.data.ctrl[:] = 0
         self.data.ctrl[self.grip_actuator] = GRIP_OPEN
         self.step(300)
@@ -291,13 +309,13 @@ class PickAndPlace:
             raise RuntimeError("Marker is not aligned over the hole")
 
         seated = False
-        for height in (0.902, 0.892, 0.882, 0.872, 0.862, 0.852, 0.842, 0.832, 0.822, 0.815):
+        for height in (0.902, 0.892, 0.882, 0.872, 0.862):
             q_insert = self.solve_held(
                 "marker", np.array([*hole, height]), MARKER_DOWN, self.data.qpos[self.qadr]
             )
             self.move("insert", q_insert, 1.5, GRIP_CLOSED)
             position, rotation = self.pose("marker")
-            if position[2] < 0.83 and np.linalg.norm(position[:2] - hole) < 0.002:
+            if position[2] < 0.89 and np.linalg.norm(position[:2] - hole) < 0.002:
                 seated = True
                 break
             if np.linalg.norm(position[:2] - hole) > 0.005:
@@ -308,14 +326,15 @@ class PickAndPlace:
         self.move("release", self.data.qpos[self.qadr].copy(), 1.0, GRIP_OPEN)
         self.step(500)
         self.move("retract", q_above_hole, 2.0, GRIP_OPEN)
+        self.step(2500)
         position, rotation = self.pose("marker")
         if not (
             np.linalg.norm(position[:2] - hole) < 0.002
-            and 0.813 < position[2] < 0.816
+            and 0.855 < position[2] < 0.870
             and rotation[:, 2] @ MARKER_DOWN > 0.99
         ):
             raise RuntimeError(f"Marker did not remain in the hole: {position}")
-        print(f"Success: marker seated in holder hole ({hole_x}, {hole_y})")
+        print("Success: marker seated in SO-101 base socket")
         if not marker_only:
             self.cap_marker()
         if self.viewer is not None:
@@ -328,8 +347,6 @@ class PickAndPlace:
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--view", action="store_true", help="show the animated MuJoCo viewer")
-    parser.add_argument("--hole-x", type=int, choices=range(6), default=2)
-    parser.add_argument("--hole-y", type=int, choices=range(5), default=2)
     parser.add_argument("--marker-only", action="store_true", help="stop after placing the marker")
     args = parser.parse_args()
     task = PickAndPlace()
@@ -338,9 +355,9 @@ def main():
 
         with mujoco.viewer.launch_passive(task.model, task.data) as viewer:
             task.viewer = viewer
-            task.run(args.hole_x, args.hole_y, args.marker_only)
+            task.run(args.marker_only)
     else:
-        task.run(args.hole_x, args.hole_y, args.marker_only)
+        task.run(args.marker_only)
 
 
 if __name__ == "__main__":

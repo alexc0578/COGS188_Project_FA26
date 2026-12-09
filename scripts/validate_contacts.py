@@ -13,6 +13,18 @@ import numpy as np
 
 SCENE = Path(__file__).resolve().parents[1] / "envs" / "pen_cap_scene.xml"
 MODEL = mujoco.MjModel.from_xml_path(str(SCENE))
+PARK_ARM = (0.47, 0.33, 0.05, 1.19, 2.09)
+ARM_JOINTS = (
+    "robot_shoulder_pan", "robot_shoulder_lift", "robot_elbow_flex",
+    "robot_wrist_flex", "robot_wrist_roll",
+)
+
+
+def park_robot(data):
+    for name, value in zip(ARM_JOINTS, PARK_ARM):
+        data.qpos[MODEL.joint(name).qposadr[0]] = value
+        data.ctrl[MODEL.actuator(name).id] = value
+    data.ctrl[MODEL.actuator("robot_gripper").id] = 0.3
 
 
 def free_pose(data, name, position, quaternion):
@@ -82,26 +94,26 @@ def test_grip_and_transport(name):
     print(f"{name}: gripped and transported with the arm")
 
 
-def test_holder_holes():
-    for x_index in range(6):
-        for y_index in range(5):
-            data = mujoco.MjData(MODEL)
-            target = np.array([0.07 + 0.014 * x_index, 0.036 + 0.014 * y_index])
-            free_pose(data, "marker", [*target, 0.86], [1, 0, 0, 0])
-            for _ in range(500):
-                mujoco.mj_step(MODEL, data)
-            marker = data.body("marker").xpos
-            assert np.linalg.norm(marker[:2] - target) < 0.001
-            assert 0.813 < marker[2] < 0.816
-            assert min(c.dist for c in object_contacts(data, "marker")) > -0.001
-    print("holder: marker settled in all 30 holes")
+def test_holder_socket():
+    data = mujoco.MjData(MODEL)
+    park_robot(data)
+    target = np.array([0.098, 0.36])
+    free_pose(data, "marker", [*target, 0.90], [0, 1, 0, 0])
+    for _ in range(1000):
+        mujoco.mj_step(MODEL, data)
+    marker = data.body("marker").xpos
+    assert np.linalg.norm(marker[:2] - target) < 0.002
+    assert 0.855 < marker[2] < 0.870
+    assert min(c.dist for c in object_contacts(data, "marker")) > -0.001
+    print("holder: marker settled in SO-101 base socket")
 
 
 def test_cap_seating():
     data = mujoco.MjData(MODEL)
-    target = [0.07, 0.036]
-    free_pose(data, "marker", [*target, 0.86], [0, 1, 0, 0])
-    for _ in range(500):
+    park_robot(data)
+    target = [0.098, 0.36]
+    free_pose(data, "marker", [*target, 0.90], [0, 1, 0, 0])
+    for _ in range(1000):
         mujoco.mj_step(MODEL, data)
     marker_position = data.body("marker").xpos.copy()
     # Open cap end starts 26 mm below the cap body's center.
@@ -115,11 +127,11 @@ def test_cap_seating():
     assert np.linalg.norm(cap_position[:2] - marker_position[:2]) < 0.002
     assert 0.065 < cap_position[2] - marker_position[2] < 0.075
     assert min(c.dist for c in object_contacts(data, "cap")) > -0.001
-    print("cap: seated on an upright marker in a holder hole")
+    print("cap: seated on an upright marker in the base socket")
 
 
 if __name__ == "__main__":
     test_grip_and_transport("marker")
     test_grip_and_transport("cap")
-    test_holder_holes()
+    test_holder_socket()
     test_cap_seating()

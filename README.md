@@ -8,7 +8,15 @@ Also, you are free and encouraged to share this project after the course and to 
 ## SGS pen cap simulation
 
 The MuJoCo scene is in `envs/pen_cap_scene.xml`. It references the SO-101 robot
-model in `robots/so101_arm/` and the marker, cap, and holder meshes in `assets/`.
+model in `robots/so101_arm/`, marker and cap meshes in `assets/`, and a
+stationary copy of the SO-101 base in place of the printed holder. The arm and
+spare base sit at the table's `y=+0.40 m` edge, with about 15 mm of each base
+overhanging it for clamps. The marker target is the small opening in the spare
+base at `(0.098, 0.36)`. The Sharpie's lower end tapers before it enters the
+small opening in the base. The collision model uses stepped widths for this
+taper and an eight-wall approximation of the base opening. The marker rests
+above the rim with only its narrow end inserted, matching the physical fit you
+confirmed. The exact seated height and contact stiffness remain approximate.
 The original calibrated robot XML is preserved; the camera variant adds the
 public SO-101 wrist mount and lens camera. Camera mount sources and license are
 noted in `robots/so101_arm/so101_new_calib_wrist_camera.xml`.
@@ -18,6 +26,30 @@ From the repository root, install dependencies and open the scene:
 ```bash
 uv sync
 uv run scripts/view_scene.py
+```
+
+To run the marker placement IK demonstration headlessly:
+
+```bash
+uv run python scripts/ik_place_marker.py
+```
+
+To place the marker and then put the cap on it:
+
+```bash
+uv run python scripts/pick_and_place.py
+```
+
+On macOS, use MuJoCo's `mjpython` for the animated viewer:
+
+```bash
+uv run mjpython scripts/ik_place_marker.py --view
+```
+
+For the animated marker-and-cap sequence, run:
+
+```bash
+uv run mjpython scripts/pick_and_place.py --view
 ```
 
 To save overhead and wrist camera previews:

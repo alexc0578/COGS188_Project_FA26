@@ -59,11 +59,11 @@ PAD_GEOM_NAMES = ("robot_fixed_finger_pad", "robot_moving_finger_pad")
 CAP_MOUTH_OFFSET = 0.026
 MARKER_TIP_OFFSET = 0.059
 SEATED_CAP_CENTER_OFFSET = 0.070
-MARKER_HOLE_POSITION = np.array([0.098, 0.064, 0.8145], dtype=np.float64)
+MARKER_HOLE_POSITION = np.array([0.098, 0.36, 0.864], dtype=np.float64)
 MARKER_DOWN_QUAT = np.array([0.0, 1.0, 0.0, 0.0], dtype=np.float64)
 UP = np.array([0.0, 0.0, 1.0])
 MARKER_HOLE_HOVER = np.array([*MARKER_HOLE_POSITION[:2], 0.92])
-MARKER_RELEASE_POSITION = np.array([*MARKER_HOLE_POSITION[:2], 0.829])
+MARKER_RELEASE_POSITION = np.array([*MARKER_HOLE_POSITION[:2], 0.872])
 MarkerStart = Literal["mixed", "holder", "table"]
 
 OBS_DIM = 61
@@ -329,7 +329,7 @@ class PenCapEnv(gym.Env[np.ndarray, np.ndarray]):
     def _randomize_reset(self) -> None:
         """Stage the unassembled objects for the selected starting pose."""
 
-        cap_position = np.array([0.005, 0.130, 0.776], dtype=np.float64)
+        cap_position = np.array([0.005, 0.190, 0.776], dtype=np.float64)
         cap_position[:2] += self.np_random.uniform(
             -self.config.cap_xy_jitter, self.config.cap_xy_jitter, size=2
         )
@@ -385,7 +385,7 @@ class PenCapEnv(gym.Env[np.ndarray, np.ndarray]):
         offset = self.data.xpos[self._marker_body_id] - MARKER_HOLE_POSITION
         return bool(
             np.linalg.norm(offset[:2]) < 0.005
-            and abs(offset[2]) < 0.005
+            and abs(offset[2]) < 0.008
             and self._marker_axis() @ (-UP) > 0.98
         )
 
