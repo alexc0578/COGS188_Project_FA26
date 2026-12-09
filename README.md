@@ -34,7 +34,7 @@ physical wrist camera model still need comparison with the real setup.
 Trains a simulated SO-101 arm to put a marker in a holder and cap it. **PPO** learns which joint targets to send and **SGS** gives the policy feedback about how well each action advances the current stage. There are two different starts: *tabletop* = the robot has to place the marker in the holder first, and *holder* = pen starts in the holder, so all robot has to do is cap it.
 
 ### Training PPO + SGS
-Run this command to train the model (full training = 500 updates and 4,096 steps with mixed tabeltop vs holder starts)
+Run this command to train the model (full training = 500 updates and 4,096 steps with mixed tabletop vs holder starts)
 
 ```bash
 uv run python src/ppo_sgs.py --train --marker-start mixed
@@ -51,3 +51,26 @@ Optionally, you can test the algorithm with a small smoke test that only runs 2 
 ```bash
 uv run python src/ppo_sgs.py --train --marker-start table --updates 2 --rollout-steps 640
 ```
+## PPO baseline
+
+Train the PPO baseline on the same simulation:
+
+```bash
+uv run python src/ppo.py --train --marker-start mixed
+```
+
+Check that the environment loads:
+
+```bash
+uv run python src/ppo.py --check-scene
+```
+
+Run the deterministic PPO helper check with:
+
+```bash
+python3 scripts/evaluate_ppo.py
+```
+
+The reproducible JSON report is saved to
+`results/ppo/ppo_smoke_results.json`. It checks PPO calculations, not task
+success or a trained robot policy.
