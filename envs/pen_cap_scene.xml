@@ -8,7 +8,7 @@
   <option timestep="0.002" gravity="0 0 -9.81" integrator="implicitfast"/>
 
   <visual>
-    <global offwidth="1280" offheight="720"/>
+    <global offwidth="1920" offheight="1080"/>
     <rgba haze="1 1 1 1"/>
   </visual>
   <asset>
@@ -32,10 +32,11 @@
 
   <worldbody>
     <light name="key" pos="-0.2 -0.3 2.0" dir="0.2 0.2 -1" diffuse="1 1 1"/>
-    <!-- Fixed overhead RGB view. Its position and intrinsics are provisional
-         until the physical camera is measured. The second camera is mounted
-         on the attached robot's camera body and moves with the gripper. -->
-    <camera name="overhead" pos="0 0 1.40" zaxis="0 0 1" fovy="50" resolution="640 480"/>
+    <!-- XPCAM eagle-eye camera: 17 in = 0.4318 m above the 0.75 m tabletop.
+         The 78-degree vertical FOV approximates its advertised 110-degree
+         wide view at 16:9. Exact calibration awaits a checkerboard image. -->
+    <camera name="eagle_eye" pos="-0.06 0.29 1.1818" zaxis="0 0 1"
+            fovy="78" resolution="1920 1080"/>
     <geom name="floor" type="plane" pos="0 0 0" size="2 2 0.1" rgba="1 1 1 1"/>
     <geom name="backdrop" type="plane" pos="0 0.75 0.8" euler="1.57079632679 0 0" size="2 2 0.1" rgba="1 1 1 1" contype="0" conaffinity="0"/>
 

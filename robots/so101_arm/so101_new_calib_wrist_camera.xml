@@ -126,10 +126,14 @@
                     <!-- Part wrist_camera_so101_v1 -->
                     <geom type="mesh" class="visual" mesh="wrist_camera_so101_v1" material="wrist_camera_so101_v1_material"/>
                     <geom type="mesh" class="collision" mesh="wrist_camera_so101_v1" material="wrist_camera_so101_v1_material"/>
-                  <!-- Lens pose/intrinsics from public ICL-so101 OV2710 camera variant.
-                       The mount geometry above is TheRobotStudio's hex-nut 32x32 UVC design. -->
-                  <camera name="wrist_camera" pos="0 0 0.028" quat="0 1 0 0"
-                          resolution="1920 1080" sensorsize="0.00576 0.00324" focal="0.0036 0.0036"/>
+                  <!-- InnoMaker U20CAM-720P wrist camera. The vendor specifies
+                       1280x720 and 102-degree horizontal FOV, equivalent to
+                       about 69.6 degrees vertical in a pinhole 16:9 model.
+                       The lens position follows the existing 32x32 mount;
+                       its optical axis is aimed 20 degrees toward the gripper
+                       work area. Calibrate the physical mount before transfer. -->
+                  <camera name="wrist_camera" pos="0 0 0.028" quat="0.17364818 0.98480775 0 0"
+                          resolution="1280 720" fovy="69.6"/>
                   </body>
                 </body>
                 <!-- Link moving_jaw_so101_v1 -->

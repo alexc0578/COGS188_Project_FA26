@@ -18,8 +18,13 @@ taper and an eight-wall approximation of the base opening. The marker rests
 above the rim with only its narrow end inserted, matching the physical fit you
 confirmed. The exact seated height and contact stiffness remain approximate.
 The original calibrated robot XML is preserved; the camera variant adds the
-public SO-101 wrist mount and lens camera. Camera mount sources and license are
-noted in `robots/so101_arm/so101_new_calib_wrist_camera.xml`.
+public SO-101 wrist mount and a view for the InnoMaker U20CAM-720P module.
+The XPCAM 1080p eagle-eye camera is mounted 17 inches above the tabletop.
+Both cameras are represented as RGB pinhole cameras. The wrist view uses
+1280×720 and the vendor's 102° horizontal field of view; the eagle-eye view
+uses 1920×1080 and a provisional 78° vertical field of view based on the
+advertised 110° wide view. Physical lens distortion and camera pose still
+need checkerboard calibration.
 
 From the repository root, install dependencies and open the scene:
 
@@ -52,15 +57,15 @@ For the animated marker-and-cap sequence, run:
 uv run mjpython scripts/pick_and_place.py --view
 ```
 
-To save overhead and wrist camera previews:
+To save eagle-eye and wrist previews during the IK demonstration on macOS:
 
 ```bash
-uv run scripts/render_cameras.py
+uv run mjpython scripts/render_cameras.py
 ```
 
-The preview script uses a cap approach pose for the wrist view; it does not
-change the scene's default reset pose. The overhead camera placement and exact
-physical wrist camera model still need comparison with the real setup.
+The eagle-eye image is captured after cap lift, when the marker and base are
+visible; the wrist image is captured after capping. The files are written to
+`camera_previews/eagle_eye.png` and `camera_previews/robot_wrist_camera.png`.
 
 ## PPO + SGS cap-placement policy
 Trains a simulated SO-101 arm to put a marker in a holder and cap it. **PPO** learns which joint targets to send and **SGS** gives the policy feedback about how well each action advances the current stage. There are two different starts: *tabletop* = the robot has to place the marker in the holder first, and *holder* = pen starts in the holder, so all robot has to do is cap it.
