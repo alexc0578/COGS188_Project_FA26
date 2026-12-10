@@ -1,0 +1,18 @@
+schema_version: 6
+id: cogs188-marker-manipulation-fa26
+name: cogs188-marker-manipulation
+organization_id: org_R94gKeCzTxrpN61i
+region: us-central
+services:
+  sim:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    resources:
+      gpu: rtx-pro-6000
+    sync:
+      - source: .
+        target: /workspace/project
+        exclude:
+          - "/.*"
+          - outputs/**

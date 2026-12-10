@@ -1,6 +1,6 @@
-"""Save a still RGB image from each camera in the pen-cap scene.
+"""Save eagle-eye and wrist RGB views during the marker-and-cap task.
 
-Run from any directory: uv run scripts/render_cameras.py
+On macOS: uv run mjpython scripts/render_cameras.py
 """
 
 from pathlib import Path
@@ -9,11 +9,11 @@ import zlib
 
 import mujoco
 
+from ik_task import PickAndPlace
+
 
 ROOT = Path(__file__).resolve().parents[1]
-SCENE = ROOT / "envs" / "pen_cap_scene.xml"
-OUTPUT = ROOT / "camera_previews"
-CAMERAS = {"overhead": (640, 480), "robot_wrist_camera": (960, 540)}
+OUTPUT = ROOT / "outputs" / "camera_previews"
 
 
 def png_chunk(kind: bytes, content: bytes) -> bytes:
@@ -33,26 +33,28 @@ def save_png(path: Path, rgb) -> None:
 
 
 def main() -> None:
-    model = mujoco.MjModel.from_xml_path(str(SCENE))
-    data = mujoco.MjData(model)
-    # The camera looks along the gripper. Preview an approach pose aimed at
-    # the cap; at the robot's zero pose it points across the room.
-    for name, angle in {
-        "robot_shoulder_pan": -0.7,
-        "robot_shoulder_lift": -0.5,
-        "robot_elbow_flex": 0.3,
-        "robot_wrist_flex": 1.4,
-    }.items():
-        joint = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_JOINT, name)
-        data.qpos[model.jnt_qposadr[joint]] = angle
-    mujoco.mj_forward(model, data)
-    OUTPUT.mkdir(exist_ok=True)
-    for camera, (width, height) in CAMERAS.items():
+    task = PickAndPlace()
+    model, data = task.model, task.data
+    OUTPUT.mkdir(parents=True, exist_ok=True)
+
+    def render(camera: str) -> None:
+        width, height = map(int, model.cam_resolution[model.camera(camera).id])
         with mujoco.Renderer(model, height=height, width=width) as renderer:
             renderer.update_scene(data, camera=camera)
             path = OUTPUT / f"{camera}.png"
             save_png(path, renderer.render())
             print(path)
+
+    original_move = task.move
+
+    def capture_move(name, *args, **kwargs):
+        original_move(name, *args, **kwargs)
+        if name == "cap lift":
+            render("eagle_eye")
+
+    task.move = capture_move
+    task.run()
+    render("robot_wrist_camera")
 
 
 if __name__ == "__main__":
