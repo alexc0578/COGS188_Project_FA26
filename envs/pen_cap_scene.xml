@@ -1,20 +1,21 @@
 <?xml version="1.0" encoding="utf-8"?>
 <mujoco model="pen_cap_task">
   <!-- Coordinates are metres. The tabletop is z=0.75; the SO-101 arm and the
-       separate stationary base sit at its y=+0.40 edge. Marker and cap STLs use millimetres
+       camera sit at its bottom (negative Y) edge. The holder, cap and marker
+       share a row 0.254 m in front of the robot mount. Marker and cap STLs use millimetres
        and are scaled by 0.001 below. Initial object poses are staging poses,
        not a preassembled cap-on-marker state. -->
   <compiler angle="radian" autolimits="true"/>
   <option timestep="0.002" gravity="0 0 -9.81" integrator="implicitfast"/>
 
   <visual>
-    <global offwidth="1920" offheight="1080"/>
+    <global offwidth="1920" offheight="1080" azimuth="-90" elevation="-45"/>
     <rgba haze="1 1 1 1"/>
   </visual>
   <asset>
     <!-- The camera variant uses TheRobotStudio's SO-101 hex-nut wrist camera
          mount and a published OV2710 lens pose. The original calibrated robot
-         XML is preserved alongside it. Match this mount to the real hardware. -->
+         XML is preserved alongside it. -->
     <model name="so101" file="../robots/so101_arm/so101_new_calib_wrist_camera.xml"/>
     <!-- MuJoCo's STL loader requires binary STL; sharpie_binary.stl is a
          geometry-identical conversion of the original ASCII sharpie.stl. -->
@@ -34,8 +35,8 @@
     <light name="key" pos="-0.2 -0.3 2.0" dir="0.2 0.2 -1" diffuse="1 1 1"/>
     <!-- XPCAM eagle-eye camera: 17 in = 0.4318 m above the 0.75 m tabletop.
          The 78-degree vertical FOV approximates its advertised 110-degree
-         wide view at 16:9. Exact calibration awaits a checkerboard image. -->
-    <camera name="eagle_eye" pos="-0.06 0.29 1.1818" zaxis="0 0 1"
+         wide view at 16:9. -->
+    <camera name="eagle_eye" pos="0.26 -0.36 1.1818" xyaxes="1 0 0 0 0.86192 0.50704"
             fovy="78" resolution="1920 1080"/>
     <geom name="floor" type="plane" pos="0 0 0" size="2 2 0.1" rgba="1 1 1 1"/>
     <geom name="backdrop" type="plane" pos="0 0.75 0.8" euler="1.57079632679 0 0" size="2 2 0.1" rgba="1 1 1 1" contype="0" conaffinity="0"/>
@@ -46,14 +47,13 @@
 
     <!-- Attach the robot's world body so its own joints, actuators and mesh paths
          remain defined by the original, unmodified XML. -->
-    <body name="robot_mount" pos="-0.22 0.36 0.75">
+    <body name="robot_mount" pos="0.40 -0.36 0.75" euler="0 0 1.57079632679">
       <attach model="so101" prefix="robot_"/>
     </body>
 
-    <!-- The spare base and the robot mount both overhang the table edge
-         by about 15 mm, leaving room for a real clamp. The marker's tapered
-         butt fits the smaller opening near local x=-0.00625. -->
-    <body name="holder" pos="0.104 0.36 0.75">
+    <!-- Left-to-right staging row: holder, cap, marker. The marker's tapered
+         butt fits the holder opening near local x=-0.00625. -->
+    <body name="holder" pos="0.23 -0.106 0.75" euler="0 0 4.71238898038">
       <geom name="spare_base_plate_visual" type="mesh" mesh="spare_base_plate_mesh"
             pos="-0.00636471 0 -0.0024" quat="0.5 0.5 0.5 0.5"
             material="spare_base_mat" contype="0" conaffinity="0" group="2"/>
@@ -67,7 +67,7 @@
             rgba="0 0 0 0" group="3"/>
       <!-- A shallow stop approximates the press-fit depth of the tapered butt.
            Without it the simplified MuJoCo contacts let the marker creep down
-           and eventually escape although the real base holds it. -->
+           and eventually escape. -->
       <geom name="socket_stop" type="box" pos="-0.00625 0 0.051" size="0.005 0.005 0.001"
             solref="0.005 1" rgba="0 0 0 0" group="3"/>
       <geom name="socket_wall_0" type="box" pos="0.00113 0 0.0345" size="0.002 0.0033 0.0325"
@@ -91,10 +91,9 @@
     <!-- Marker and cap are independent free bodies. Primitive collision shapes
          approximate the narrow marker tip and the cap's open lower 22 mm so
          the cap can slide over the tip. The 14 g / 4 g masses are assumptions;
-         their inertias approximate 125.54 mm / 52 mm slender bodies. Measure
-         the real objects before using these values for sim-to-real tuning. -->
-    <body name="marker" pos="0.015 0.26 0.75615"
-        quat="0.70710678 0 0.70710678 0">
+         their inertias approximate 125.54 mm / 52 mm slender bodies. -->
+    <body name="marker" pos="0.445 -0.106 0.75615"
+        quat="0.70710678 0.70710678 0 0">
 
         <freejoint name="marker_free"/>
 
@@ -137,7 +136,7 @@
 
     </body>
 
-    <body name="cap" pos="0.005 0.19 0.776">
+    <body name="cap" pos="0.355 -0.106 0.758" quat="0.70710678 -0.70710678 0 0">
       <freejoint name="cap_free"/>
       <inertial pos="0 0 0" mass="0.004" diaginertia="0.0000010 0.0000010 0.000000085"/>
       <geom name="cap_visual" type="mesh" mesh="cap_mesh" pos="0 0 -0.026"
@@ -162,5 +161,16 @@
     </body>
   </worldbody>
 
-  <statistic center="-0.02 0 0.80" extent="0.55"/>
+  <contact>
+    <!-- Resist tabletop rolling on the marker barrel. -->
+    <pair geom1="table" geom2="marker_barrel_collision" condim="6"
+          friction="1.2 1.2 0.01 0.002 0.002"/>
+    <!-- Extra grip on the barrel. The solref matches the mixed pad/barrel contact. -->
+    <pair geom1="robot_fixed_finger_pad" geom2="marker_barrel_collision" condim="3"
+          friction="1.2 1.5 0.01 0.001 0.001" solref="0.0175 1"/>
+    <pair geom1="robot_moving_finger_pad" geom2="marker_barrel_collision" condim="3"
+          friction="1.2 1.5 0.01 0.001 0.001" solref="0.0175 1"/>
+  </contact>
+
+  <statistic center="0.25 -0.12 0.80" extent="0.55"/>
 </mujoco>

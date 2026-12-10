@@ -1,8 +1,8 @@
 """Pick the staged marker, place it in the SO-101 base socket, then cap it with IK.
 
-Headless: .venv/bin/python scripts/pick_and_place.py
-Animated on macOS: .venv/bin/mjpython scripts/pick_and_place.py --view
-The destination is the small socket in the spare SO-101 base at the table edge.
+Headless: .venv/bin/python scripts/ik_task.py
+Animated on macOS: .venv/bin/mjpython scripts/ik_task.py --view
+Targets are read from the current scene, including the rotated holder.
 """
 
 import argparse
@@ -22,11 +22,14 @@ ARM_JOINTS = (
     "robot_wrist_roll",
 )
 GRIP_CLOSED = -0.13
-CAP_GRIP = -0.14
+CAP_GRIP = -0.13
 GRIP_OPEN = 0.30
 MARKER_DOWN = np.array([0.0, 0.0, -1.0])  # Marker +Z points down; tip points up.
 CAP_UP = np.array([0.0, 0.0, 1.0])  # The cap opening faces down.
-PICK_ROTATION = np.array([[0.0, -1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]])
+# Image up follows the table's +Y direction, including when looking down.
+# The equivalent 180-degree grasp puts the wrist camera on the inverted side.
+PICK_ROTATION = np.eye(3)
+CAMERA_UP_MIN = 0.15
 
 
 class PickAndPlace:
@@ -36,11 +39,28 @@ class PickAndPlace:
         self.viewer = viewer
         self.gripper = self.model.body("robot_gripper").id
         self.marker = self.model.body("marker").id
+        self.camera = self.model.camera("robot_wrist_camera").id
+        self._camera_trial = mujoco.MjData(self.model)
         self.qadr = np.array([self.model.joint(name).qposadr[0] for name in ARM_JOINTS])
         self.dadr = np.array([self.model.joint(name).dofadr[0] for name in ARM_JOINTS])
         self.actuators = np.array([self.model.actuator(name).id for name in ARM_JOINTS])
         self.grip_actuator = self.model.actuator("robot_gripper").id
         self.limits = np.array([self.model.joint(name).range for name in ARM_JOINTS])
+        mujoco.mj_forward(self.model, self.data)
+        # Begin low and behind the objects rather than settling from the tall
+        # zero-joint pose. Keep the fingertips clear of the tabletop.
+        mount = self.data.body("robot_mount").xpos.copy()
+        rest = self._solve_gripper(
+            mount + [0, 0.16, 0.14], PICK_ROTATION,
+            np.array([0, -0.6, 0.8, 1.35, -1.5]),
+        )
+        self.data.qpos[self.qadr] = rest
+        self.data.ctrl[self.actuators] = rest
+        grip_address = self.model.joint("robot_gripper").qposadr[0]
+        self.data.qpos[grip_address] = GRIP_OPEN
+        self.data.ctrl[self.grip_actuator] = GRIP_OPEN
+        mujoco.mj_forward(self.model, self.data)
+        self.check_camera("starting pose")
 
     def pose(self, name):
         body = self.data.body(name)
@@ -54,7 +74,58 @@ class PickAndPlace:
         local_axis = rotation.T @ held.xmat.reshape(3, 3)[:, 2]
         return local_position, local_axis
 
+    def camera_upright(self, data):
+        """Positive table +Y stays toward the top of the wrist-camera image."""
+        return float(data.cam_xmat[self.camera].reshape(3, 3)[1, 1])
+
+    def check_camera(self, stage):
+        score = self.camera_upright(self.data)
+        if score < CAMERA_UP_MIN:
+            raise RuntimeError(f"{stage}: wrist camera inverted or sideways (up={score:.3f})")
+
+    def check_path(self, target, stage):
+        """Check intermediate commanded poses before executing joint interpolation."""
+        start = self.data.ctrl[self.actuators].copy()
+        trial = self._camera_trial
+        # At most one degree between checks, with a minimum of 32 intervals.
+        count = max(32, int(np.ceil(np.max(np.abs(target - start)) / np.deg2rad(1))))
+        for phase in np.linspace(0, 1, count + 1):
+            trial.qpos[self.qadr] = start + phase * (target - start)
+            mujoco.mj_forward(self.model, trial)
+            if self.camera_upright(trial) < CAMERA_UP_MIN:
+                raise RuntimeError(f"{stage}: no upright-camera joint path to target")
+
+    def _choose_solution(self, solve, seed, stage):
+        """Prefer the preceding branch; retry nearby branches if IK or camera checks fail."""
+        seeds = [np.array(seed, copy=True), self.data.qpos[self.qadr].copy()]
+        for roll in (-1.5, -0.8):
+            candidate = seeds[0].copy()
+            candidate[-1] = roll
+            seeds.append(candidate)
+        errors = []
+        for candidate in seeds:
+            try:
+                result = solve(candidate)
+                self.check_path(result, stage)
+                return result
+            except RuntimeError as error:
+                errors.append(str(error))
+        raise RuntimeError(f"{stage}: no reachable upright-camera solution; {errors[-1]}")
+
     def solve_gripper(self, target, rotation, seed):
+        # Parallel fingers admit two symmetric grasp orientations. Keep the
+        # camera-side solution and use the other only if its entire path is upright.
+        errors = []
+        for orientation in (rotation, rotation @ np.diag([-1., -1., 1.])):
+            try:
+                return self._choose_solution(
+                    lambda q: self._solve_gripper(target, orientation, q), seed, "gripper IK"
+                )
+            except RuntimeError as error:
+                errors.append(str(error))
+        raise RuntimeError("; ".join(errors))
+
+    def _solve_gripper(self, target, rotation, seed):
         """Damped Jacobian IK for the five arm joints and a gripper pose."""
         trial = mujoco.MjData(self.model)
         trial.qpos[self.qadr] = seed
@@ -89,6 +160,11 @@ class PickAndPlace:
         return trial.qpos[self.qadr].copy()
 
     def solve_held(self, name, target, axis_goal, seed):
+        return self._choose_solution(
+            lambda q: self._solve_held(name, target, axis_goal, q), seed, f"{name} IK"
+        )
+
+    def _solve_held(self, name, target, axis_goal, seed):
         """Place a held object while allowing rotation around its own axis."""
         local_position, local_axis = self.grip_transform(name)
         trial = mujoco.MjData(self.model)
@@ -118,7 +194,7 @@ class PickAndPlace:
                 jacobian @ jacobian.T + 1e-5 * np.eye(6), error
             )
             trial.qpos[self.qadr] = np.clip(
-                trial.qpos[self.qadr] + 0.3 * change,
+                trial.qpos[self.qadr] + np.clip(0.3 * change, -0.15, 0.15),
                 self.limits[:, 0] + 0.001,
                 self.limits[:, 1] - 0.001,
             )
@@ -138,6 +214,7 @@ class PickAndPlace:
     def step(self, count):
         for index in range(count):
             mujoco.mj_step(self.model, self.data)
+            self.check_camera("settling")
             if self.viewer is not None and index % 10 == 0:
                 if not self.viewer.is_running():
                     raise RuntimeError("Viewer closed before the sequence finished")
@@ -145,6 +222,7 @@ class PickAndPlace:
                 time.sleep(10 * self.model.opt.timestep)
 
     def move(self, name, target, seconds, grip, tracked="marker"):
+        self.check_path(target, name)
         count = round(seconds / self.model.opt.timestep)
         start = self.data.ctrl[self.actuators].copy()
         grip_start = self.data.ctrl[self.grip_actuator]
@@ -154,6 +232,7 @@ class PickAndPlace:
             self.data.ctrl[self.actuators] = start + blend * (target - start)
             self.data.ctrl[self.grip_actuator] = grip_start + blend * (grip - grip_start)
             mujoco.mj_step(self.model, self.data)
+            self.check_camera(name)
             if self.viewer is not None and index % 10 == 0:
                 if not self.viewer.is_running():
                     raise RuntimeError("Viewer closed before the sequence finished")
@@ -174,47 +253,35 @@ class PickAndPlace:
         return {"robot_fixed_finger_pad", "robot_moving_finger_pad"} <= pads
 
     def cap_marker(self):
-        """Grasp the cap from the side, lift it, and seat it on the marker tip."""
-        # Rotate the original side grasp about the cap to approach from the
-        # table side of the edge-mounted arm. This keeps the same finger/cap
-        # transform while moving the pickup into the arm's reachable workspace.
-        q_side = np.array([-0.610, 0.062, 1.405, -1.114, -1.520])
-        trial = mujoco.MjData(self.model)
-        trial.qpos[self.qadr] = q_side
-        mujoco.mj_forward(self.model, trial)
-        side_rotation = trial.xmat[self.gripper].reshape(3, 3).copy()
-        side_position = trial.xpos[self.gripper].copy()
-        cap_position, _ = self.pose("cap")
-        angle = -1.37
-        c, s = np.cos(angle), np.sin(angle)
-        yaw = np.array([[c, -s, 0], [s, c, 0], [0, 0, 1]])
-        grip_position = cap_position + yaw @ (side_position - np.array([0.005, 0.49, 0.776]))
-        grip_rotation = yaw @ side_rotation
-        q_grip = self.solve_gripper(grip_position, grip_rotation, q_side)
-        q_pre = self.solve_gripper(
-            grip_position + [0, 0, 0.05], grip_rotation, q_grip
-        )
-
+        """Grasp the horizontal cap from above, lift it, and seat it on the marker tip."""
         current_position, current_rotation = self.pose("robot_gripper")
         q_clear = self.solve_gripper(
-            current_position + [0, 0, 0.03], current_rotation,
-            self.data.qpos[self.qadr],
+            current_position + [0, 0, 0.08], current_rotation,
+            self.data.qpos[self.qadr].copy(),
         )
-        self.move("clear marker", q_clear, 2.0, GRIP_OPEN, "cap")
+        self.move("clear marker", q_clear, 2.0, GRIP_OPEN)
+        cap_position, _ = self.pose("cap")
+        grip_position = cap_position + np.array([0, 0, 0.095])
+        q_grip = self.solve_gripper(
+            grip_position, PICK_ROTATION, self.data.qpos[self.qadr].copy()
+        )
+        q_pre = self.solve_gripper(
+            grip_position + [0, 0, 0.07], PICK_ROTATION, q_grip
+        )
         self.move("cap approach", q_pre, 3.0, GRIP_OPEN, "cap")
         self.move("cap descend", q_grip, 2.0, GRIP_OPEN, "cap")
         self.move("cap grip", q_grip, 1.0, CAP_GRIP, "cap")
         if not self.pad_contacts("cap"):
             raise RuntimeError("Cap was not grasped by both fingertips")
-
-        cap_position, _ = self.pose("cap")
-        q_lift = self.solve_held(
-            "cap", np.array([*cap_position[:2], 0.90]), CAP_UP,
-            q_grip,
-        )
-        self.move("cap lift", q_lift, 3.0, CAP_GRIP, "cap")
-        if self.data.body("cap").xpos[2] < 0.88 or not self.pad_contacts("cap"):
+        self.move("cap lift", q_pre, 3.0, CAP_GRIP, "cap")
+        if self.data.body("cap").xpos[2] < 0.81 or not self.pad_contacts("cap"):
             raise RuntimeError("Cap slipped during lift")
+        cap_position, _ = self.pose("cap")
+        q_turn = self.solve_held(
+            "cap", np.array([*cap_position[:2], 0.93]), CAP_UP,
+            self.data.qpos[self.qadr].copy(),
+        )
+        self.move("cap turn", q_turn, 3.0, CAP_GRIP, "cap")
 
         marker_position, _ = self.pose("marker")
         q_above = self.solve_held(
@@ -266,15 +333,17 @@ class PickAndPlace:
         print("Success: cap seated on marker in the SO-101 base")
 
     def run(self, marker_only=False):
-        hole = np.array([0.098, 0.36])
-        self.data.ctrl[:] = 0
+        mujoco.mj_forward(self.model, self.data)
+        holder_position, holder_rotation = self.pose("holder")
+        hole = (holder_position + holder_rotation @ np.array([-0.00625, 0, 0]))[:2]
+        self.data.ctrl[self.actuators] = self.data.qpos[self.qadr]
         self.data.ctrl[self.grip_actuator] = GRIP_OPEN
         self.step(300)
         initial, _ = self.pose("marker")
 
         pick = np.array([initial[0], initial[1], initial[2] + 0.10219])
         q_pick = self.solve_gripper(
-            pick, PICK_ROTATION, np.array([0.47, 0.33, 0.05, 1.19, 2.09])
+            pick, PICK_ROTATION, np.array([0.20, 0.33, 0.05, 1.19, -1.32])
         )
         q_above_pick = self.solve_gripper(
             pick + [0, 0, 0.07], PICK_ROTATION, q_pick
@@ -289,12 +358,12 @@ class PickAndPlace:
         turn_position = np.array([initial[0] + 0.005, initial[1], 0.92])
         q_turn = self.solve_held(
             "marker", turn_position, MARKER_DOWN,
-            np.array([0.474, -1.339, 1.369, -0.027, -1.524]),
+            self.data.qpos[self.qadr].copy(),
         )
         self.move("turn up", q_turn, 4.0, GRIP_CLOSED)
         q_above_hole = self.solve_held(
             "marker", np.array([*hole, 0.92]), MARKER_DOWN,
-            np.array([-0.216, -0.357, 0.788, -0.380, -1.518]),
+            self.data.qpos[self.qadr].copy(),
         )
         self.move("transfer", q_above_hole, 4.0, GRIP_CLOSED)
         if self.data.body("marker").xpos[2] < 0.88 or not self.pad_contacts("marker"):
